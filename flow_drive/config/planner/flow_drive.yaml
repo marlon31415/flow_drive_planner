@@ -13,3 +13,4 @@ flow_drive:
   emergency_brake_enabled: True
   interplan: False
   alternative_routing: False
+  mock_route_description: False  # plan with planner.MOCK_ROUTE_DESCRIPTION (wrong-instruction test)

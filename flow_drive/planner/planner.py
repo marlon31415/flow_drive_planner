@@ -109,6 +109,14 @@ def outputs_to_trajectory(
     return states
 
 
+# Deliberately wrong instruction for the wrong-instruction test (mock_route_description=True): the model gets
+# this text instead of the OSRM description; maneuver positions and headings stay the real ones.
+MOCK_ROUTE_DESCRIPTION = (
+    "Depart; Continue uturn in 10 meters; Continue uturn in 10 meters; "
+    "Continue uturn in 10 meters; Arrive at destination in 0 meters"
+)
+
+
 class FlowDrivePlannerWrapper(AbstractPlanner):
     # Let planner use the nuPlan scenario object (invalid for submissions)
     requires_scenario: bool = True
@@ -126,6 +134,7 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
         emergency_brake_enabled: bool = True,
         interplan: bool = False,
         alternative_routing: bool = False,
+        mock_route_description: bool = False,
         scenario: Optional[AbstractScenario] = None,
     ):
         assert device in ["cpu", "cuda"], f"device {device} not supported"
@@ -169,6 +178,7 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
         self._interplan = interplan
         # Whether to use alternative routing from nucontrol
         self._alternative_routing = alternative_routing
+        self._mock_route_description = mock_route_description
 
         self._route_end = (
             None  # might differ from mission goal because it comes from route-dataset
@@ -370,9 +380,9 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
             self._device,
         )
 
-        # mock_route_description = "Depart; Continue uturn in 10 meters; Continue uturn in 10 meters; Continue uturn in 10 meters; Arrive at destination in 0 meters"
-        # model_inputs["route_description"] = [mock_route_description]
-        model_inputs["route_description"] = [route_description]
+        model_inputs["route_description"] = [
+            MOCK_ROUTE_DESCRIPTION if self._mock_route_description else route_description
+        ]
 
         return model_inputs
 
