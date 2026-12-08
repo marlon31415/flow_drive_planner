@@ -113,7 +113,7 @@ def train_gpu_adaptive(params: ConfigBox):
     mlflow.set_tracking_uri(ROOT_DIR + "/mlruns")
 
     if global_rank == 0:
-        mlflow.start_run()
+        mlflow.start_run(run_name=os.environ.get("MLFLOW_RUN_NAME") or None)
         active_run = mlflow.active_run()
         run_id = active_run.info.run_id if active_run else "unknown"
         print(
