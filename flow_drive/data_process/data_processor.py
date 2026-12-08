@@ -78,6 +78,8 @@ class DataProcessor(object):
         route_maneuver_positions,
         route_maneuver_headings=None,
         device="cpu",
+        route_polyline=None,
+        route_polyline_valid=None,
     ):
         """
         ego
@@ -163,6 +165,11 @@ class DataProcessor(object):
             route_batch["route_maneuver_headings"] = np.array(
                 [route_maneuver_headings], dtype=np.float32
             )
+        if route_polyline is not None:
+            route_batch["route_polyline"] = np.array([route_polyline], dtype=np.float64)
+            route_batch["route_polyline_valid"] = np.array(
+                [route_polyline_valid], dtype=bool
+            )
         route_batch_local = route_to_local_frame(
             route_batch
         )  # Function is designed to process batches
@@ -175,6 +182,8 @@ class DataProcessor(object):
             route_maneuver_headings = route_batch_local[
                 "route_maneuver_headings"
             ].squeeze(0)
+        # Explicit validity masks: a real point can sit at [0, 0] after the transform.
+        route_maneuver_valid = route_batch_local["route_maneuver_valid"].squeeze(0)
 
         # print("ego current state:", ego_current_state)
 
@@ -186,6 +195,12 @@ class DataProcessor(object):
         }
         if route_maneuver_headings is not None:
             data["route_maneuver_headings"] = route_maneuver_headings
+        data["route_maneuver_valid"] = route_maneuver_valid.numpy().astype(np.bool_)
+        if route_polyline is not None:
+            data["route_polyline"] = route_batch_local["route_polyline"].squeeze(0)
+            data["route_polyline_valid"] = (
+                route_batch_local["route_polyline_valid"].squeeze(0).numpy().astype(np.bool_)
+            )
         data.update(vector_map)
         data = convert_to_model_inputs(data, device)
 

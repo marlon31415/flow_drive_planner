@@ -7,9 +7,20 @@ from box import ConfigBox
 from flow_drive.model.module.mixer import MixerBlock
 from route_language_encoder.vocabulary_encoder.encoder import VocabularyRouteEncoder
 from route_language_encoder.utils.encoder_utils import (
+    EncoderOutput,
     to_cumulative_distances,
     truncate_route_description,
 )
+
+# Coordinate baselines that share the language model's map-to-route (M2R) architecture: they
+# only differ in how the route tokens are built, everything downstream of the tokens (M2R
+# cross-attention, route head, soft route embedding, gated residual) is the same code path.
+#   goal:      one token, the destination pose (FD-Goal)
+#   poses:     one token per upcoming maneuver pose, first max_route_steps (FD-Poses)
+#   polyline:  one token per OSRM route polyline vertex within the field of view (FD-Polyline)
+POSE_ROUTE_LEVELS = ("goal", "poses", "polyline")
+# Upper bound on route tokens of the pose baselines (index embedding size).
+MAX_POSE_ROUTE_TOKENS = 256
 
 
 class Encoder(nn.Module):
@@ -46,6 +57,8 @@ class Encoder(nn.Module):
                 config, "route_cumulative_distance", True
             ),
             route_gated_residual=getattr(config, "route_gated_residual", False),
+            route_polyline_heading=getattr(config, "route_polyline_heading", True),
+            route_step_pose=getattr(config, "route_step_pose", True),
         )
 
         self.fusion = FusionEncoder(
@@ -100,6 +113,9 @@ class Encoder(nn.Module):
         route_description = inputs["route_description"]
         route_maneuver_positions = inputs["route_maneuver_positions"]
         route_maneuver_headings = inputs.get("route_maneuver_headings")
+        route_maneuver_valid = inputs.get("route_maneuver_valid")
+        route_polyline = inputs.get("route_polyline")
+        route_polyline_valid = inputs.get("route_polyline_valid")
 
         B = neighbors.shape[0]
 
@@ -116,6 +132,9 @@ class Encoder(nn.Module):
             route_maneuver_positions,
             ego_anchor,
             route_maneuver_headings,
+            route_maneuver_valid=route_maneuver_valid,
+            route_polyline=route_polyline,
+            route_polyline_valid=route_polyline_valid,
         )
 
         encoding_input = [encoding_neighbors, encoding_static, encoding_lanes]
@@ -389,6 +408,8 @@ class LaneFusionEncoder(nn.Module):
         route_token_pool="cls",
         route_cumulative_distance=True,
         route_gated_residual=False,
+        route_polyline_heading=True,
+        route_step_pose=True,
     ):
         super().__init__()
 
@@ -399,10 +420,22 @@ class LaneFusionEncoder(nn.Module):
         self.route_fusion_binary = route_fusion_binary
         self.route_cumulative_distance = route_cumulative_distance
         self.route_gated_residual = route_gated_residual
+        # polyline level: True = heading computed from neighbouring vertices, False = no heading
+        # (OSRM's geometry has none); the token then gets cos = sin = 0 instead.
+        self.route_polyline_heading = route_polyline_heading
         if self.route_fusion not in ["m2r", "r2m"]:
             raise ValueError(
                 f"Unsupported route_fusion='{self.route_fusion}'. Use 'm2r' or 'r2m'."
             )
+        if self.route_pool_level in POSE_ROUTE_LEVELS and self.route_fusion != "m2r":
+            raise ValueError(
+                f"route_pool_level='{self.route_pool_level}' is only implemented with "
+                "route_fusion='m2r'."
+            )
+        # Every level whose route tokens go through map-to-route cross-attention.
+        self._uses_m2r = self.route_pool_level in POSE_ROUTE_LEVELS or (
+            self.route_pool_level == "step" and self.route_fusion == "m2r"
+        )
 
         self._lane_len = lane_len
         self._channel = channels_mlp_dim
@@ -412,8 +445,6 @@ class LaneFusionEncoder(nn.Module):
         self.traffic_emb = nn.Linear(4, channels_mlp_dim)
         if self.route_pool_level == "none" or self.route_fusion_binary:
             self.is_route_emb = nn.Embedding(2, channels_mlp_dim)
-        if self.route_pool_level in ["goal", "points"]:
-            self.goal_emb = nn.Linear(2, channels_mlp_dim)
 
         self.channel_pre_project = Mlp(
             in_features=8,
@@ -452,6 +483,7 @@ class LaneFusionEncoder(nn.Module):
                     hidden_dim=channels_mlp_dim,
                     max_route_steps=max_route_steps,
                     token_pool=route_token_pool,
+                    use_step_pose=route_step_pose,
                 )
                 self.route_fusion_encoder = RouteFusionEncoder(
                     hidden_dim=channels_mlp_dim,
@@ -463,6 +495,7 @@ class LaneFusionEncoder(nn.Module):
                     hidden_dim=channels_mlp_dim,
                     max_route_steps=max_route_steps,
                     token_pool=route_token_pool,
+                    use_step_pose=route_step_pose,
                 )
                 self.route_conditioner = RouteToLaneConditioner(
                     hidden_dim=channels_mlp_dim,
@@ -470,6 +503,15 @@ class LaneFusionEncoder(nn.Module):
                     drop_path_rate=drop_path_rate,
                     use_spatial_attn_bias=use_spatial_attn_bias,
                 )
+
+        if self.route_pool_level in POSE_ROUTE_LEVELS:
+            self.route_encoder = PoseRouteEncoder(
+                hidden_dim=channels_mlp_dim, max_tokens=MAX_POSE_ROUTE_TOKENS
+            )
+            self.route_fusion_encoder = RouteFusionEncoder(
+                hidden_dim=channels_mlp_dim,
+                use_spatial_attn_bias=use_spatial_attn_bias,
+            )
 
         if self.route_aux_loss:
             self.route_prediction_head = nn.Sequential(
@@ -494,13 +536,25 @@ class LaneFusionEncoder(nn.Module):
         route_maneuver_positions,
         ego_anchor,
         route_maneuver_headings=None,
+        route_maneuver_valid=None,
+        route_polyline=None,
+        route_polyline_valid=None,
     ):
         """
         x: B, P, V, D (x, y, x'-x, y'-y, x_left-x, y_left-y, x_right-x, y_right-y, traffic(4))
         speed_limit: B, P, 1
         has_speed_limit: B, P, 1
         """
-        if self.route_pool_level == "step" or self.route_pool_level == "points":
+        if self.route_pool_level in POSE_ROUTE_LEVELS:
+            route_tokens = self._pose_route_tokens(
+                route_maneuver_positions,
+                route_maneuver_headings,
+                route_maneuver_valid,
+                route_polyline,
+                route_polyline_valid,
+            )
+
+        if self.route_pool_level == "step":
             # Skip the "depart" step and cap both inputs at max_route_steps, in lockstep,
             # so route_description and route_maneuver_positions stay aligned downstream.
             if self.route_cumulative_distance:
@@ -590,36 +644,6 @@ class LaneFusionEncoder(nn.Module):
             route_embedding = self.is_route_emb(lanes_is_route)
             x = x_base + route_embedding  # [B * P, channels_mlp_dim]
 
-        if self.route_pool_level == "goal":
-            goals = torch.zeros((B, 2), device=x.device)
-            for i in range(B):
-                last_maneuver_pos = route_maneuver_positions[
-                    i, route_maneuver_positions[i].nonzero(as_tuple=True)[0][-1]
-                ]
-                goals[i] = last_maneuver_pos
-            goals = goals.repeat_interleave(P, dim=0)[valid_indices]  # [B * P, 2]
-            goal_embedding = self.goal_emb(goals)
-            x = x_base + goal_embedding  # [B * P, channels_mlp_dim]
-
-        if self.route_pool_level == "points":
-            points = route_maneuver_positions[:, : self.max_route_steps]
-            points_embedding = self.goal_emb(
-                points
-            )  # [B, max_route_steps, channels_mlp_dim]
-
-            # Masked mean pooling over valid route steps only.
-            valid_step_mask = (points.abs().sum(dim=-1) > 0).unsqueeze(-1)
-            valid_step_mask = valid_step_mask.to(dtype=points_embedding.dtype)
-            valid_step_count = valid_step_mask.sum(dim=1).clamp_min(1.0)
-            points_embedding = (points_embedding * valid_step_mask).sum(
-                dim=1
-            ) / valid_step_count  # [B, channels_mlp_dim]
-
-            points_embedding = points_embedding.repeat_interleave(P, dim=0)[
-                valid_indices
-            ]  # [B * P, 2]
-            x = x_base + points_embedding  # [B * P, channels_mlp_dim]
-
         # Condition lane embeddings with route->lane cross-attention in channel space.
         if self.route_pool_level == "step" and self.route_fusion == "r2m":
             encoder_output = self.route_encoder(
@@ -652,12 +676,18 @@ class LaneFusionEncoder(nn.Module):
 
             x = x_base + lane_route_delta[valid_lane_mask]
 
-        if self.route_pool_level == "step" and self.route_fusion == "m2r":
-            encoder_output = self.route_encoder(
-                route_description,
-                route_maneuver_positions,
-                route_maneuver_headings=route_maneuver_headings,
-            )
+        if self._uses_m2r:
+            if self.route_pool_level in POSE_ROUTE_LEVELS:
+                token_pos, token_heading, token_valid = route_tokens
+                encoder_output = self.route_encoder(token_pos, token_heading, token_valid)
+                step_pos_xy = token_pos  # [B, n_route_tokens, 2]
+            else:
+                encoder_output = self.route_encoder(
+                    route_description,
+                    route_maneuver_positions,
+                    route_maneuver_headings=route_maneuver_headings,
+                )
+                step_pos_xy = route_maneuver_positions  # [B, max_route_steps, 2]
             route_encoding = encoder_output.x  # [B, n_route_steps, channels_mlp_dim]
             route_encoding_mask = encoder_output.steps_mask  # [B, n_route_steps]
 
@@ -670,7 +700,6 @@ class LaneFusionEncoder(nn.Module):
             lane_pos_xy = pos[
                 :, :, :2
             ]  # [B, P, 2] already in normalized ego-local frame
-            step_pos_xy = route_maneuver_positions  # [B, max_route_steps, 2]
 
             lane_tokens = self.route_fusion_encoder(
                 lane=lane_tokens,
@@ -725,6 +754,136 @@ class LaneFusionEncoder(nn.Module):
         x_result = x_result.view(B, P, -1)
 
         return x_result, mask_p.reshape(B, -1), pos.view(B, P, -1), route_logits
+
+
+    def _pose_route_tokens(
+        self,
+        maneuver_positions,
+        maneuver_headings,
+        maneuver_valid,
+        polyline,
+        polyline_valid,
+    ):
+        """Positions, headings and validity of the route tokens of a pose baseline.
+
+        Inputs are ego-local and normalized (positions), headings in radians relative to the ego.
+        Returns ([B, S, 2], [B, S], [B, S] bool with True = real token).
+        """
+        if self.route_pool_level == "polyline":
+            if polyline is None:
+                raise ValueError(
+                    "route_pool_level='polyline' needs inputs['route_polyline'] "
+                    "(provided by FlowDriveDataset and the planner)."
+                )
+            if polyline_valid is None:
+                polyline_valid = polyline.abs().sum(dim=-1) > 0
+            polyline_valid = polyline_valid.bool()
+            heading = (
+                polyline_heading(polyline, polyline_valid)
+                if self.route_polyline_heading
+                else None
+            )
+            return polyline, heading, polyline_valid
+
+        if maneuver_valid is None:
+            # Padding is exactly zero (the normalizer keeps it so); a real maneuver at exactly
+            # [0, 0] after normalization is the rare failure mode of this fallback.
+            maneuver_valid = maneuver_positions.abs().sum(dim=-1) > 0
+        maneuver_valid = maneuver_valid.bool()
+        if maneuver_headings is None:
+            maneuver_headings = torch.zeros_like(maneuver_positions[..., 0])
+
+        if self.route_pool_level == "goal":
+            # Destination = the last valid maneuver ("arrive"), from the untruncated list.
+            S = maneuver_positions.shape[1]
+            idx = torch.arange(S, device=maneuver_positions.device).expand_as(maneuver_valid)
+            last = torch.where(maneuver_valid, idx, torch.zeros_like(idx)).max(dim=1).values
+            gather = last[:, None]
+            goal_pos = torch.gather(
+                maneuver_positions, 1, gather[..., None].expand(-1, -1, 2)
+            )  # [B, 1, 2]
+            goal_heading = torch.gather(maneuver_headings, 1, gather)  # [B, 1]
+            goal_valid = maneuver_valid.any(dim=1, keepdim=True)  # [B, 1]
+            return goal_pos, goal_heading, goal_valid
+
+        # poses: skip "depart", keep the next max_route_steps maneuvers (as the language model)
+        sl = slice(1, self.max_route_steps + 1)
+        return (
+            maneuver_positions[:, sl],
+            maneuver_headings[:, sl],
+            maneuver_valid[:, sl],
+        )
+
+
+def polyline_heading(points, valid):
+    """Heading of travel at each polyline point from its neighbours, [B, K].
+
+    Forward difference to the next valid point, backward difference at the last one. Works on
+    normalized coordinates because the normalization scales x and y equally.
+    """
+    seg = points[:, 1:] - points[:, :-1]  # [B, K-1, 2]
+    seg_valid = (valid[:, 1:] & valid[:, :-1]).unsqueeze(-1)
+    seg = torch.where(seg_valid, seg, torch.zeros_like(seg))
+    direction = torch.zeros_like(points)
+    direction[:, :-1] = seg  # forward difference
+    has_next = torch.zeros_like(valid)
+    has_next[:, :-1] = seg_valid.squeeze(-1)
+    backward = torch.zeros_like(points)
+    backward[:, 1:] = seg
+    direction = torch.where(has_next.unsqueeze(-1), direction, backward)
+    heading = torch.atan2(direction[..., 1], direction[..., 0])
+    return torch.where(valid, heading, torch.zeros_like(heading))
+
+
+class PoseRouteEncoder(nn.Module):
+    """Route tokens from poses: MLP(x, y, cos, sin) + learned token-index embedding.
+
+    The coordinate counterpart of VocabularyRouteEncoder: same pose MLP and per-token index
+    embedding, without the words. Its output feeds the same RouteFusionEncoder (M2R).
+    """
+
+    def __init__(self, hidden_dim, max_tokens=MAX_POSE_ROUTE_TOKENS):
+        super().__init__()
+        self.max_tokens = max_tokens
+        self.pose_emb = Mlp(
+            in_features=4,
+            hidden_features=hidden_dim,
+            out_features=hidden_dim,
+            act_layer=nn.GELU,
+            drop=0.0,
+        )
+        self.index_emb = nn.Embedding(max_tokens, hidden_dim)
+
+    def forward(self, positions, headings, valid):
+        """
+        positions: [B, S, 2], headings: [B, S] or None, valid: [B, S] bool (True = real token)
+        headings=None means "no heading available": cos and sin are fed as 0, which no real
+        heading produces (cos^2 + sin^2 = 1), so the model cannot mistake it for a direction.
+        Returns EncoderOutput(x=[B, S, D], steps_mask=[B, S] with True = padding).
+        """
+        B, S, _ = positions.shape
+        if S > self.max_tokens:
+            raise ValueError(f"{S} route tokens exceed max_tokens={self.max_tokens}")
+        if headings is None:
+            direction = torch.zeros_like(positions)
+        else:
+            headings = headings.to(positions.dtype)
+            direction = torch.stack([torch.cos(headings), torch.sin(headings)], dim=-1)
+        pose = torch.cat([positions, direction], dim=-1)
+        x = self.pose_emb(pose) + self.index_emb(
+            torch.arange(S, device=positions.device)
+        )[None]
+        x = x * valid[..., None].to(x.dtype)
+
+        # A row without any route token would make every lane attend over an all -inf row,
+        # which is NaN. Leave slot 0 (a zero pose) attendable for those rows, as the language
+        # encoder does for empty steps.
+        steps_mask = ~valid
+        empty = steps_mask.all(dim=1)
+        if empty.any():
+            steps_mask = steps_mask.clone()
+            steps_mask[empty, 0] = False
+        return EncoderOutput(x=x, steps_mask=steps_mask)
 
 
 class FusionEncoder(nn.Module):

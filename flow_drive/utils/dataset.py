@@ -29,7 +29,10 @@ from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import (
     NuPlanScenarioBuilder,
 )
 from route_description_generation.dataset_index import load_by_token
-from route_description_generation.osrm_client import extract_maneuver_headings
+from flow_drive.data_process.route_geometry import (
+    route_maneuver_headings as compute_route_maneuver_headings,
+    route_polyline_from_osrm,
+)
 
 
 class ClusterStatsRetriever:
@@ -221,6 +224,11 @@ class FlowDriveDataset(Dataset):
         self._predicted_neighbor_num = config.predicted_neighbor_num
         self._future_len = config.future_time_horizon * 10  # 10Hz
         self._dt = 0.1  # 10Hz
+        # OSRM arrive-step heading correction (see data_processing in config.yaml)
+        self._route_arrive_heading_fix = bool(config.route_arrive_heading_fix)
+        # Route polyline points near the ego (see data_processing in config.yaml)
+        self._route_polyline_radius_m = float(config.route_polyline_radius_m)
+        self._route_polyline_max_points = int(config.route_polyline_max_points)
 
         self.action_normalizer = StateNormalizer.from_json(config)
         self.observation_normalizer = ObservationNormalizer.from_json(config)
@@ -576,12 +584,10 @@ class FlowDriveDataset(Dataset):
         route_maneuver_positions = np.array(
             route_data["routing_data"]["route_maneuver_positions"]
         )
-        route_maneuver_headings = np.array(
-            extract_maneuver_headings(
-                route_data["routing_data"]["route_directions"],
-                max_maneuvers=route_maneuver_positions.shape[0],
-            ),
-            dtype=np.float32,
+        route_maneuver_headings = compute_route_maneuver_headings(
+            route_data["routing_data"]["route_directions"],
+            max_maneuvers=route_maneuver_positions.shape[0],
+            arrive_heading_fix=self._route_arrive_heading_fix,
         )
         # Invalid maneuvers are padded with [0, 0].
         # After local transformation first position might indistinguishable from invalid maneuvers.
@@ -605,6 +611,16 @@ class FlowDriveDataset(Dataset):
             "route_maneuver_valid": route_maneuver_valid,
             "anchor_ego_state": anchor_ego_state,
         }
+        # Polyline baseline: OSRM route polyline vertices (map frame) within the ego's field of view.
+        route_polyline, route_polyline_valid = route_polyline_from_osrm(
+            route_data["routing_data"]["route_directions"],
+            epsg=route_data["routing_data"]["route_epsg"],
+            center_xy=anchor_ego_state[:2],
+            radius_m=self._route_polyline_radius_m,
+            max_points=self._route_polyline_max_points,
+        )
+        data["route_polyline"] = route_polyline
+        data["route_polyline_valid"] = route_polyline_valid
         return data
 
     def inputs_augmentation(self, inputs):

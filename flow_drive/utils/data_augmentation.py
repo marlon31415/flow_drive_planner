@@ -305,6 +305,16 @@ class StatePerturbation:
                 )
                 inputs["route_maneuver_headings"][route_pad] = 0.0
 
+        # route polyline (polyline baseline) - same rigid transform as the maneuver positions
+        if "route_polyline" in inputs:
+            polyline_pad = ~inputs["route_polyline_valid"].bool()
+            inputs["route_polyline"] = vector_transform(
+                inputs["route_polyline"].to(transform_matrix.dtype),
+                transform_matrix,
+                center_xy,
+            )
+            inputs["route_polyline"][polyline_pad] = 0.0
+
         # static objects xy
         mask = torch.sum(torch.ne(inputs["static_objects"][..., :10], 0), dim=-1) == 0
         inputs["static_objects"][..., :2] = vector_transform(

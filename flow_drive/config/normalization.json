@@ -30,5 +30,9 @@
     "route_maneuver_positions": {
         "mean": [10, 0],
         "std": [20, 20]
+    },
+    "route_polyline": {
+        "mean": [10, 0],
+        "std": [20, 20]
     }
   }

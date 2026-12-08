@@ -372,6 +372,37 @@ def route_to_local_frame(batch):
                 dtype=torch.float32,
             )
 
+        # The resampled OSRM route polyline (polyline baseline) lives in the same map frame as
+        # the maneuver positions and carries its own validity mask, since a real point can
+        # land on [0, 0] after the transform just like a maneuver can.
+        polyline = batch.get("route_polyline")
+        if polyline is not None:
+            if isinstance(polyline, torch.Tensor):
+                polyline = polyline.detach().cpu().numpy()
+            polyline = np.asarray(polyline, dtype=np.float64)
+            polyline_valid = batch.get("route_polyline_valid")
+            if polyline_valid is None:
+                polyline_valid = ~np.all(polyline == 0.0, axis=-1)
+            elif isinstance(polyline_valid, torch.Tensor):
+                polyline_valid = polyline_valid.detach().cpu().numpy()
+            polyline_valid = np.asarray(polyline_valid, dtype=bool)
+
+            local_polyline = np.zeros_like(polyline, dtype=np.float32)
+            for b in range(B):
+                sel = polyline_valid[b]
+                if np.any(sel):
+                    local_polyline[b, sel] = coordinates_to_local_frame(
+                        coords=polyline[b][sel],
+                        anchor_state=anchor_state[b],
+                        precision=np.float32,
+                    )
+            batch["route_polyline"] = torch.from_numpy(local_polyline).to(
+                device=device, dtype=torch.float32
+            )
+            batch["route_polyline_valid"] = torch.from_numpy(polyline_valid).to(
+                device=device
+            )
+
     return batch
 
 

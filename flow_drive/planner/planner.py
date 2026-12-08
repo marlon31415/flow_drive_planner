@@ -11,7 +11,12 @@ import glob
 
 warnings.filterwarnings("ignore")
 
-from route_description_generation.osrm_client import extract_maneuver_headings
+from flow_drive.data_process.route_geometry import (
+    route_maneuver_headings as compute_route_maneuver_headings,
+    route_polyline_from_osrm,
+)
+
+from flow_drive.utils.route_metrics import contested_lane_mask, valid_lane_mask
 
 from nuplan.common.maps.abstract_map import AbstractMap
 from nuplan.common.maps.maps_datatypes import SemanticMapLayer
@@ -362,8 +367,20 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
             self._route_warned = True
         route_description = selection.description
         route_maneuver_positions = selection.maneuver_positions
-        route_maneuver_headings = extract_maneuver_headings(
-            selection.routing_output, max_maneuvers=len(route_maneuver_positions)
+        dp = self._planner.params.data_processing
+        route_maneuver_headings = compute_route_maneuver_headings(
+            selection.routing_output,
+            max_maneuvers=len(route_maneuver_positions),
+            arrive_heading_fix=bool(dp.route_arrive_heading_fix),
+        )
+        # Same live OSRM response the description comes from, so the polyline baseline sees the
+        # route of the current step exactly like it saw the stored one in training.
+        route_polyline, route_polyline_valid = route_polyline_from_osrm(
+            selection.routing_output,
+            epsg=self._epsg,
+            center_xy=(ego_state.rear_axle.x, ego_state.rear_axle.y),  # = observation anchor
+            radius_m=float(dp.route_polyline_radius_m),
+            max_points=int(dp.route_polyline_max_points),
         )
 
         model_inputs = self._data_processor.observation_adapter(
@@ -374,6 +391,8 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
             route_maneuver_positions,
             route_maneuver_headings,
             self._device,
+            route_polyline=route_polyline,
+            route_polyline_valid=route_polyline_valid,
         )
 
         model_inputs["route_description"] = [

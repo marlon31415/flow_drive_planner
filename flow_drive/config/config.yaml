@@ -29,6 +29,11 @@ data_processing:
   # sampling weights for scenarios
   weighted_sampling: True
   balance_mode: "cluster"  # "scenario_type" or "cluster"
+  route_polyline_radius_m: 100.0
+  # OSRM reports bearing_after=0 for every "arrive" step, i.e. a constant "north" destination
+  # heading. True takes bearing_before for it instead.
+  route_arrive_heading_fix: False
+  route_polyline_max_points: 64
 
 encoder:
   agent_num: 32
@@ -42,7 +47,9 @@ encoder:
   static_objects_state_dim: 10
   encoder_drop_path_rate: 0.1
   decoder_drop_path_rate: 0.1
-  route_pool_level: "step"  # "step" or "none" or "goal" or "points"
+  # "step" (language), "none" (HD-map route), "no" (no route),
+  # M2R coordinate baselines: "goal", "poses", "polyline" (need route_fusion "m2r")
+  route_pool_level: "step"
   route_fusion: "r2m"  # "m2r" or "r2m" map-to-route or route-to-map fusion
   route_fusion_binary: True # whether to use binary route fusion (only for r2m and m2r)
   max_route_steps: 3
@@ -51,6 +58,8 @@ encoder:
   route_token_pool: "cls" # "cls" = self-attention over route tokens, "mean" = mean pooling over route tokens
   route_cumulative_distance: True # step distances measured from the ego, not from the previous maneuver
   route_gated_residual: False
+  route_polyline_heading: False # polyline level: heading from neighbouring vertices (True) or none, cos=sin=0 (False)
+  route_step_pose: True # step level: add MLP(x, y, cos, sin) of each maneuver to its language token (False = ablation)
 
 diffuser:
   pred_horizon: 40
