@@ -176,8 +176,12 @@ def train_gpu_adaptive(params: ConfigBox):
     accumulated_diffusion_loss = 0.0
     accumulated_route_aux_loss = 0.0
 
+    # num_epochs sets the length of the cosine LR schedule; stop_epoch only ends the run early, so a
+    # run stopped at epoch 100 is the same model as epoch 100 of a full num_epochs run.
+    stop_epoch = min(params.train.get("stop_epoch") or params.train.num_epochs, params.train.num_epochs)
+
     # Training loop
-    for epoch_idx in range(start_epoch, params.train.num_epochs + 1):
+    for epoch_idx in range(start_epoch, stop_epoch + 1):
         epoch_loss = list()
         batch_iterator = tqdm(
             train_dataloader,
@@ -266,7 +270,7 @@ def train_gpu_adaptive(params: ConfigBox):
             mlflow.log_metric("epoch_train_loss", np.mean(epoch_loss), step=epoch_idx)
 
             # Save and log checkpoint
-            if epoch_idx % 10 == 0 and epoch_idx > 0:
+            if epoch_idx > 0 and (epoch_idx % 10 == 0 or epoch_idx == stop_epoch):
                 checkpoint_path = f"checkpoints/epoch_{epoch_idx}_checkpoint.pth"
                 os.makedirs("checkpoints", exist_ok=True)
                 torch.save(

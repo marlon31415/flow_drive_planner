@@ -3,6 +3,15 @@ data_processing:
   map_original_path: "/path/to/maps"
   data_processed_path: "/path/to/already/saved/processed/data"
   data_processed_list:  "/path/to/already/saved/processed/data/scenarios_training.json"  # under the same folder as in the processed data
+  # Optional: train on several processed-scenario directories at once, e.g. the real scenarios plus
+  # a generated alternative-route set. When set, this REPLACES data_processed_path /
+  # data_processed_list / route_data / route_index above for the training dataset; each entry needs
+  # its own manifest and its own lg_routing pair. Leave it out for the single-directory behaviour.
+  # Note the sampling weights are positional over the concatenated manifest order, so changing this
+  # list means they are recomputed (under a new file name -- the old one is left in place).
+  data_sources:
+    - {path: "/mrtstorage/datasets_tmp/nuplan-flowdrive-routing/train",     list: "scenarios_training.json", route_data: "lg_routing_data.jsonl", route_index: "lg_routing_index.sqlite"}
+    - {path: "/mrtstorage/datasets_tmp/nuplan-flowdrive-routing/train_alt_from_train", list: "scenarios_training.json", route_data: "lg_routing_data.jsonl", route_index: "lg_routing_index.sqlite", weight: 3.7}
   normalization_file_path: null   # defaults to bundled flow_drive/config/normalization.json
   ego_future_clusters_path: null  # defaults to bundled flow_drive/config/ego_future_clusters.pkl
   data_processed_path_val: "/path/to/route/data/for/validation"
@@ -62,6 +71,7 @@ train:
   persistent_workers: True
   batch_size: 350
   num_epochs: 400
+  stop_epoch: null # end the run after this epoch; the LR schedule still spans num_epochs. null = num_epochs
   ema_power: 0.99
   warmup_steps: 1500
   learning_rate: 0.0002
