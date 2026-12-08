@@ -190,14 +190,10 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
         self._reference_polyline = None
         self._reference_kind = "trajectory"
         self._route_warned = False
-        self._route_data_file = os.path.join(
-            self._params.data_processing.data_processed_path_val,
-            self._params.data_processing.route_data,
-        )
-        self._route_index_file = os.path.join(
-            self._params.data_processing.data_processed_path_val,
-            self._params.data_processing.route_index,
-        )
+        # Validation routing rows: val_data_path with the routing file names of train_data.
+        data_cfg = self._params.data_processing
+        self._route_data_file = os.path.join(data_cfg["val_data_path"], data_cfg["train_data"]["route_data"])
+        self._route_index_file = os.path.join(data_cfg["val_data_path"], data_cfg["train_data"]["route_index"])
 
     def name(self) -> str:
         """

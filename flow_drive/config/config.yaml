@@ -1,22 +1,22 @@
 data_processing:
   data_original_path: "/path/to/nuplan-v1.1/splits/trainval"
   map_original_path: "/path/to/maps"
-  data_processed_path: "/path/to/already/saved/processed/data"
-  data_processed_list:  "/path/to/already/saved/processed/data/scenarios_training.json"  # under the same folder as in the processed data
-  # Optional: train on several processed-scenario directories at once, e.g. the real scenarios plus
-  # a generated alternative-route set. When set, this REPLACES data_processed_path /
-  # data_processed_list / route_data / route_index above for the training dataset; each entry needs
-  # its own manifest and its own lg_routing pair. Leave it out for the single-directory behaviour.
-  # Note the sampling weights are positional over the concatenated manifest order, so changing this
-  # list means they are recomputed (under a new file name -- the old one is left in place).
-  data_sources:
-    - {path: "/mrtstorage/datasets_tmp/nuplan-flowdrive-routing/train",     list: "scenarios_training.json", route_data: "lg_routing_data.jsonl", route_index: "lg_routing_index.sqlite"}
-    - {path: "/mrtstorage/datasets_tmp/nuplan-flowdrive-routing/train_alt_from_train", list: "scenarios_training.json", route_data: "lg_routing_data.jsonl", route_index: "lg_routing_index.sqlite", weight: 3.7}
+  # Source 1: the processed original nuPlan training data. Always used.
+  train_data:
+    path: "/path/to/processed/train"
+    list: "scenarios_training.json"          # manifest inside path
+    route_data: "lg_routing_data.jsonl"      # routing rows inside path (same file names in alt_data and val_data_path)
+    route_index: "lg_routing_index.sqlite"
+  # Source 2: an optional generated set (e.g. nuscenario_generation alternative routes). Unused while
+  # path is null. Each manifest in lists becomes its own sampling group: its weight multiplies the
+  # cluster-balanced sampling weights of its rows (weighted_sampling must be on for weight != 1).
+  alt_data:
+    path: null
+    lists:
+      - {list: "scenarios_training.json", weight: 1.0}
   normalization_file_path: null   # defaults to bundled flow_drive/config/normalization.json
   ego_future_clusters_path: null  # defaults to bundled flow_drive/config/ego_future_clusters.pkl
-  data_processed_path_val: "/path/to/route/data/for/validation"
-  route_data: "lg_routing_data.jsonl" # under the same folder as in the processed data
-  route_index: "lg_routing_index.sqlite" # under the same folder as in the processed data
+  val_data_path: "/path/to/processed/val14"
   agent_num: 32
   static_objects_num: 5
   predicted_neighbor_num: 10

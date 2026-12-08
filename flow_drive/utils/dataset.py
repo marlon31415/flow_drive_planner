@@ -4,6 +4,8 @@ default_n_threads = 8
 os.environ["OPENBLAS_NUM_THREADS"] = f"{default_n_threads}"
 os.environ["MKL_NUM_THREADS"] = f"{default_n_threads}"
 os.environ["OMP_NUM_THREADS"] = f"{default_n_threads}"
+import hashlib
+import json
 import pickle
 import time
 import torch
@@ -134,17 +136,86 @@ class ClusterStatsRetriever:
         return cluster_indices, cluster_mean_std
 
 
+class DataSource:
+    """One manifest of processed scenarios: its directory, manifest, routing index and sampling weight.
+
+    The dataset is source 1 (``train_data``, the original data) plus, when ``alt_data.path`` is set,
+    one source per manifest in ``alt_data.lists`` (e.g. generated alternative routes and their
+    mid-change rows), trained alongside without copying anything into the original directory.
+    """
+
+    def __init__(self, path, list_file, route_data, route_index, weight=1.0):
+        self.path = str(path)
+        self.list_file = str(list_file if os.path.isabs(str(list_file)) else os.path.join(self.path, list_file))
+        self.route_data_path = os.path.join(self.path, route_data)
+        self.route_index_path = os.path.join(self.path, route_index)
+        #: Multiplies every sampling weight of this source, so a small generated set can be drawn
+        #: as often as a large real one. 1.0 leaves the balance at the natural manifest sizes.
+        self.weight = float(weight)
+        if self.weight <= 0:
+            raise ValueError(f"source weight must be positive, got {weight!r} for {self.list_file}")
+
+    @property
+    def file_names(self):
+        return openjson(self.list_file)
+
+    def fingerprint(self):
+        """Identity of this source for the sampling-weight cache key.
+
+        ``weight`` is deliberately absent: it is applied *after* the cached cluster assignment, so
+        changing it must not force a ~12-minute recomputation over the whole dataset.
+        """
+        return {"path": self.path, "list_file": os.path.basename(self.list_file)}
+
+    def __repr__(self):
+        return f"DataSource({self.list_file!r})"
+
+
+def build_data_sources(config):
+    """Source 1 (``train_data``) plus one source per ``alt_data.lists`` entry when ``alt_data.path`` is set.
+
+    The routing file names (``route_data`` / ``route_index``) are those of ``train_data`` for every source.
+    """
+    # Item access throughout: `list` is also a method name on the ConfigBox.
+    train = config["train_data"]
+    sources = [DataSource(train["path"], train["list"], train["route_data"], train["route_index"])]
+    alt = config.get("alt_data") or {}
+    if alt.get("path"):
+        lists = alt.get("lists") or []
+        if not lists:
+            raise ValueError("alt_data.path is set but alt_data.lists is empty")
+        for entry in lists:
+            sources.append(
+                DataSource(alt["path"], entry["list"], train["route_data"], train["route_index"], entry.get("weight", 1.0))
+            )
+    return sources
+
+
 class FlowDriveDataset(Dataset):
     def __init__(self, config, device="cpu"):
         self.weights_file_extension = "training"
-        self.data_dir = config.data_processed_path
-        self.data_list = openjson(config.data_processed_list)
-        self.route_data_path = os.path.join(
-            config.data_processed_path, config.route_data
-        )
-        self.route_index_path = os.path.join(
-            config.data_processed_path, config.route_index
-        )
+        self.sources = build_data_sources(config)
+
+        # data_list stays a flat list of file names, and data_source_index says which source each
+        # one came from. Index order is what the sampling weights are positional over, so it must
+        # stay stable for a given set of manifests.
+        self.data_list = []
+        self.data_source_index = []
+        for source_idx, source in enumerate(self.sources):
+            names = source.file_names
+            self.data_list.extend(names)
+            self.data_source_index.extend([source_idx] * len(names))
+        if len(self.sources) > 1:
+            print(
+                f"Dataset assembled from {len(self.sources)} sources: "
+                + ", ".join(f"{s.list_file} ({len(s.file_names)})" for s in self.sources)
+            )
+
+        # The first source stays the "home" directory: cache files (weights, scenario types) live
+        # there, and single-source configs therefore behave exactly as before.
+        self.data_dir = self.sources[0].path
+        self.route_data_path = self.sources[0].route_data_path
+        self.route_index_path = self.sources[0].route_index_path
         self.config = config
         self._past_neighbor_num = config.agent_num
         self._predicted_neighbor_num = config.predicted_neighbor_num
@@ -172,6 +243,110 @@ class FlowDriveDataset(Dataset):
             else:
                 raise ValueError(f"Unknown balance mode: {config.balance_mode}")
 
+            # WeightedRandomSampler yields dataset indices, so a weights array of the wrong length
+            # does not fail loudly -- it silently reweights the wrong scenarios. Catch it here.
+            if len(self.weights) != len(self):
+                raise ValueError(
+                    f"sampling weights have {len(self.weights)} entries but the dataset has "
+                    f"{len(self)}. The weights are positional over the manifest order, so they "
+                    "must be recomputed whenever the set of scenarios changes."
+                )
+
+            self.weights = self._apply_source_weights(self.weights)
+        elif any(source.weight != 1.0 for source in self.sources):
+            raise ValueError(
+                "a data source sets `weight` but data_processing.weighted_sampling is False, so "
+                "no sampler is built and the weight would be silently ignored. Enable "
+                "weighted_sampling, or drop the weight."
+            )
+
+    def _apply_source_weights(self, weights):
+        """Scale each scenario's weight by its source's ``weight``.
+
+        Applied on top of the cluster-balanced weights rather than replacing them, so a generated
+        set can be given the sampling share of a much larger one while the cluster balancing within
+        each source is preserved. Sampling share is proportional to ``weight x sum(cluster weights)``
+        of a source, not to its size, which is why the reported shares below are worth reading.
+        """
+        weights = np.asarray(weights, dtype=np.float64).copy()
+        if all(source.weight == 1.0 for source in self.sources):
+            return weights
+
+        index = np.asarray(self.data_source_index)
+        for source_idx, source in enumerate(self.sources):
+            weights[index == source_idx] *= source.weight
+
+        total = weights.sum()
+        print("Sampling share per source (after source weights):")
+        for source_idx, source in enumerate(self.sources):
+            selected = index == source_idx
+            print(
+                f"  {source.list_file}  n={int(selected.sum()):,}  weight={source.weight:g}  "
+                f"-> {100.0 * weights[selected].sum() / total:.2f}% of draws"
+            )
+        return weights
+
+    def _cache_fingerprint(self):
+        """What the sampling-weight cache is valid for."""
+        return {
+            "num_samples": len(self),
+            "sources": [source.fingerprint() for source in self.sources],
+        }
+
+    def _cache_paths(self, kind):
+        """Where a cache of `kind` (`cluster_weights` / `scenario_types`) lives.
+
+        The file name carries a digest of the source set. The weights are a *positional* array over
+        `data_list`, so adding, removing or reordering scenarios silently invalidates them, and
+        before this the cache was keyed only on a fixed name -- a stale file was loaded without a
+        word. A digest in the name means a changed dataset simply misses the cache and computes a
+        new file, leaving the old one in place for whoever is still training on the old set.
+        """
+        fingerprint = self._cache_fingerprint()
+        digest = hashlib.sha1(
+            json.dumps(fingerprint, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:12]
+        stem = f"{kind}_{self.weights_file_extension}"
+        return {
+            "fingerprint": fingerprint,
+            "file": os.path.join(self.data_dir, f"{stem}-{digest}.npy"),
+            "meta": os.path.join(self.data_dir, f"{stem}-{digest}.json"),
+            "legacy": os.path.join(self.data_dir, f"{stem}.npy"),
+        }
+
+    def _load_cached_array(self, kind):
+        """Load a cached positional array for `kind`, or None when there is no usable one.
+
+        Falls back to the pre-digest file name so an existing `cluster_weights_training.npy` is
+        still picked up -- but only when its length matches the dataset, which is exactly the check
+        that was missing. The legacy file is never rewritten; a recomputation goes to the digest
+        name instead.
+        """
+        paths = self._cache_paths(kind)
+
+        if os.path.exists(paths["file"]):
+            print(f"{kind}: using cached {paths['file']}")
+            return np.load(paths["file"], allow_pickle=True)
+
+        if os.path.exists(paths["legacy"]):
+            cached = np.load(paths["legacy"], allow_pickle=True)
+            if len(cached) == len(self):
+                print(f"{kind}: using legacy cache {paths['legacy']} ({len(cached)} entries)")
+                return cached
+            print(
+                f"{kind}: ignoring {paths['legacy']} -- it has {len(cached)} entries but the "
+                f"dataset has {len(self)}. Recomputing; the existing file is left untouched."
+            )
+        return None
+
+    def _save_cached_array(self, kind, array):
+        """Write a computed cache under its digest name, with the fingerprint alongside it."""
+        paths = self._cache_paths(kind)
+        np.save(paths["file"], array, allow_pickle=True)
+        with open(paths["meta"], "w", encoding="utf-8") as f:
+            json.dump(paths["fingerprint"], f, indent=2)
+        print(f"{kind}: saved {len(array)} entries to {paths['file']}")
+
     def _compute_weights_for_balanced_clusters(self):
         """
         Compute weights to balance cluster distribution.
@@ -180,19 +355,9 @@ class FlowDriveDataset(Dataset):
         """
         print("Computing cluster-balanced weights for each trajectory...")
 
-        # Define file path for saving/loading cluster-balanced weights
-        cluster_weights_file = (
-            self.data_dir + f"/cluster_weights_{self.weights_file_extension}.npy"
-        )
-
-        # Check if precomputed cluster weights exist
-        if os.path.exists(cluster_weights_file):
-            print("Cluster-balanced weights: pre-computed weights found, loading...")
-            trajectory_weights = np.load(cluster_weights_file, allow_pickle=True)
-            print(
-                f"Loaded {len(trajectory_weights)} precomputed cluster-balanced weights"
-            )
-            return trajectory_weights
+        cached = self._load_cached_array("cluster_weights")
+        if cached is not None:
+            return cached
 
         # If precomputed weights don't exist, compute them
         print("Cluster-balanced weights: computing from scratch...")
@@ -260,11 +425,7 @@ class FlowDriveDataset(Dataset):
         # Assign weights to each trajectory based on its cluster
         trajectory_weights = inv_freq_weights[all_cluster_indices]
 
-        # Save the computed weights for future use
-        print("Saving cluster-balanced weights...")
-        np.save(cluster_weights_file, trajectory_weights, allow_pickle=True)
-        print(f"Saved cluster weights to: {cluster_weights_file}")
-
+        self._save_cached_array("cluster_weights", trajectory_weights)
         return trajectory_weights
 
     def _compute_weights_for_balanced_scenario_types(self):
@@ -370,22 +531,20 @@ class FlowDriveDataset(Dataset):
         return scenarios
 
     def _get_all_training_scenario_types(self):
-        scenario_types_file = os.path.join(
-            self.data_dir, f"scenario_types_{self.weights_file_extension}.npy"
-        )
-        if os.path.exists(scenario_types_file):
-            self.scenario_types = np.load(scenario_types_file, allow_pickle=True)
+        cached = self._load_cached_array("scenario_types")
+        if cached is not None:
+            self.scenario_types = cached
             return
-        self.scenario_types = []
         scenarios = self._get_all_training_scenarios()
         self.scenario_types = [scenario.scenario_type for scenario in scenarios]
-        np.save(scenario_types_file, self.scenario_types, allow_pickle=True)
+        self._save_cached_array("scenario_types", np.array(self.scenario_types))
 
     def __len__(self):
         return len(self.data_list)
 
     def __getitem__(self, idx):
-        data = opendata(os.path.join(self.data_dir, self.data_list[idx]))
+        source = self.sources[self.data_source_index[idx]]
+        data = opendata(os.path.join(source.path, self.data_list[idx]))
         token = self.data_list[idx].split("_")[-1].split(".")[0]
 
         anchor_ego_state = data["anchor_ego_state"]
@@ -406,7 +565,13 @@ class FlowDriveDataset(Dataset):
 
         static_objects = data["static_objects"]
 
-        route_data = load_by_token(self.route_index_path, self.route_data_path, token)
+        route_data = load_by_token(source.route_index_path, source.route_data_path, token)
+        if route_data is None:
+            raise KeyError(
+                f"no routing row for token {token!r} in {source.route_index_path}. "
+                "Every scenario in a manifest needs a language route; rebuild the manifest so it "
+                "only lists scenarios the routing index can serve."
+            )
         route_description = route_data["routing_data"]["route_description"]
         route_maneuver_positions = np.array(
             route_data["routing_data"]["route_maneuver_positions"]
