@@ -57,8 +57,8 @@ include-package-data = true
 nuplan-devkit = { git = "https://github.com/marlon31415/nuplan-devkit" }
 tuplan-garage = { git = "https://github.com/marlon31415/tuplan_garage" }
 interplan = { git = "https://github.com/ll-nick/interPlan" }
-route_language_encoder = { path = "../route_language_encoder" }
-route_description_generation = { path = "../route_description_generation" }
+route_language_encoder = { git = "https://github.com/marlon31415/route_language_encoder" }
+route_description_generation = { git = "https://github.com/KIT-MRT/nuplan-natural-language-routing-dataset" }
 
 [tool.uv]
 override-dependencies = [
