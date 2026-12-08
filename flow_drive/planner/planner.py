@@ -432,16 +432,14 @@ class FlowDrivePlannerWrapper(AbstractPlanner):
                 ].attn.register_forward_hook(_store_lane_route_attention)
 
             def _store_route_lane_logits(module, module_inputs, module_outputs):
-                if isinstance(module_outputs, torch.Tensor):
-                    attn_store["route_lane_logits"] = module_outputs.detach()
+                if isinstance(module_outputs, dict):
+                    logits = module_outputs.get("route_logits")
+                    if isinstance(logits, torch.Tensor):
+                        attn_store["route_lane_logits"] = logits.detach()
 
-            route_prediction_head = getattr(
-                self._planner.encoder.lane_encoder, "route_prediction_head", None
+            route_logits_handle = self._planner.encoder.register_forward_hook(
+                _store_route_lane_logits
             )
-            if route_prediction_head is not None:
-                route_logits_handle = route_prediction_head.register_forward_hook(
-                    _store_route_lane_logits
-                )
         try:
             if self._post_process == 1:
                 current_lane = self._trajectory_scorer.prepare_scoring(current_input)
