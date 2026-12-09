@@ -70,13 +70,22 @@ cd flow_drive_planner
 python -m pip install -e .
 ```
 
-### Closed-loop Evaluation
-- Modify the evaluation script `sim_flow_drive_planner.sh` accordingly
-- Run the evaluation script
+### Configuration
+Training and simulation are configured in one file and started with `run.sh`:
 ```bash
-chmod +x sim_flow_drive_planner.sh
-./sim_flow_drive_planner.sh
+cp settings.example.sh settings.sh   # local, not tracked; set the data paths there
+./run.sh train [VAR=value ...]       # or: sbatch [options] run.sh train
+./run.sh sim   [VAR=value ...]       # or: sbatch [options] run.sh sim
 ```
+`VAR=value` overrides a variable of `settings.sh` for this job only. Each job is recorded in
+`jobs/<time>-<kind>/` (settings used, script copy, `output.log`). Default SLURM resources are the
+`#SBATCH` lines at the top of `run.sh`; options given to `sbatch` override them.
+
+### Closed-loop Evaluation
+Set `SIM_RUNS` (MLflow run ids or names) and `SIM_EPOCHS` in `settings.sh`, then `./run.sh sim`. A model
+is given by its run only: its architecture is taken from the params the run logged and checked against
+the checkpoint. All simulation variables are listed in `settings.sh` and in the header of
+`sim_flow_drive_planner.sh`.
 
 ### Visualize the evaluation results
 - Modify the visualization script `run_nuboard_flow.py` accordingly
@@ -88,12 +97,9 @@ chmod +x sim_flow_drive_planner.sh
 chmod +x data_process.sh
 ./data_process.sh
 ```
-- Configure the paths in `flow_drive_planner/flow_drive/config/config.yaml` accordingly
-- Run the training code. Note that the first time you train with `weighted_sampling=True` in `flow_drive_planner/flow_drive/config/config.yaml`, it will take a while to compute the sampling weights and save the weights to the same folder as the processed training data.
-```bash
-chmod +x train.sh
-./train.sh 0,1,2,3,4,5,6,7  # specify the GPU ids
-```
+- Run the training with `./run.sh train`. `config.yaml` stays as it is: the overrides in `TRAIN_CONFIG`
+  (`settings.sh`) and the data paths go into a copy for the job. The first training with
+  `weighted_sampling=True` computes the sampling weights and saves them next to the processed data.
 
 ## License <a name="license"></a>
 

@@ -183,3 +183,7 @@ pyrightconfig.json
 
 # Run-specific scripts (trainings, sims); kept out of git on purpose
 run_scripts/
+
+# Local settings (copy of settings.example.sh) and job records of run.sh
+settings.sh
+jobs/
