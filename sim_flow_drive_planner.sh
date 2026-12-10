@@ -15,8 +15,10 @@
 #   SIM_POST_MODES        0 = FlowDrive, 1 = FlowDrive* (guidance and post-processing)    (default: 0)
 #   SIM_KEEP              what stays of each output after scoring: none, metrics (drops the ~56 GB
 #                         simulation_log/), all                                           (default: metrics)
-#   SIM_THREADS           Ray workers (default: CPUs of the job, at most one per 4 GB of RAM)
 #   SIM_GPUS              GPU ids outside SLURM (default: all)
+#   SIM_PER_GPU           simulations per GPU when SIM_THREADS is empty                    (default: 20)
+#   SIM_THREADS           Ray workers (default: GPUs * SIM_PER_GPU, at most one per CPU and per 4 GB
+#                         of RAM); the GPUs are always split equally over the workers
 #   SIM_RENDER            true = render videos into videos/
 #   SIM_MOCK_DESCRIPTION  true = plan with a wrong route description (wrong-instruction test, *_wrong_cmd.csv)
 #   SIM_CONFIG            config.yaml overrides on top of the run's params, "section.key=value ..."
@@ -43,11 +45,23 @@ export NUPLAN_DATA_ROOT NUPLAN_MAPS_ROOT NUPLAN_EXP_ROOT
 SIM_ALT_ROUTES="${SIM_ALT_ROUTES:-val14-alternative-routes.jsonl}"
 [[ "$SIM_ALT_ROUTES" = /* ]] || SIM_ALT_ROUTES="$FLOWDRIVE_DATA/$SIM_ALT_ROUTES"
 MLRUNS="${MLRUNS:-$REPO/mlruns/0}"
-# Ray workers: one per CPU, but at most one per 4 GB of RAM (80 workers crashed a host with < 100 GB).
+[ -z "${SLURM_JOB_ID:-}" ] && [ -n "${SIM_GPUS:-}" ] && export CUDA_VISIBLE_DEVICES="$SIM_GPUS"
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    N_GPUS=$(tr ',' '\n' <<< "$CUDA_VISIBLE_DEVICES" | grep -c .)
+else
+    N_GPUS=$(nvidia-smi -L | grep -c '^GPU')
+fi
+# Ray workers: SIM_THREADS, else SIM_PER_GPU per GPU, but at most one per CPU and one per 4 GB of RAM
+# (80 workers crashed a host with < 100 GB).
 CPUS="${SLURM_CPUS_ON_NODE:-$(nproc)}"
 MEM_GB=$(( ${SLURM_MEM_PER_NODE:-$(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo)} / 1024 ))
-THREADS="${SIM_THREADS:-$(( CPUS < MEM_GB / 4 ? CPUS : MEM_GB / 4 ))}"
-[ -z "${SLURM_JOB_ID:-}" ] && [ -n "${SIM_GPUS:-}" ] && export CUDA_VISIBLE_DEVICES="$SIM_GPUS"
+ALLOWED=$(( CPUS < MEM_GB / 4 ? CPUS : MEM_GB / 4 ))
+WANTED=$(( N_GPUS * ${SIM_PER_GPU:-20} ))
+THREADS="${SIM_THREADS:-$(( WANTED < ALLOWED ? WANTED : ALLOWED ))}"
+# GPU fraction per simulation: the GPUs split equally over the workers (at most 1), rounded down so
+# that every GPU fits its share of workers.
+GPU_SHARE=$(awk -v g="$N_GPUS" -v t="$THREADS" 'BEGIN {s = g / t; if (s > 1) s = 1; printf "%.4f", int(s * 10000) / 10000}')
+echo "simulation: $THREADS Ray workers on $N_GPUS GPUs, $GPU_SHARE GPU each"
 # Ray workers segfaulted in getenv() inside the metrics-agent client; nothing here reads Ray metrics.
 export RAY_enable_metrics_collection=0
 
@@ -108,7 +122,7 @@ simulate() {  # split challenge post_mode ckpt folder alternative_routing video_
             planner.flow_drive.interplan=true \
             scenario_filter=interplan10 \
             experiment_name="$folder" \
-            number_of_gpus_allocated_per_simulation=0.05 \
+            number_of_gpus_allocated_per_simulation="$GPU_SHARE" \
             hydra.searchpath="[$FD_CONFIGS,$INTERPLAN_CONFIGS]" \
             ${SIM_EXTRA_ARGS:-}
         return
@@ -124,7 +138,7 @@ simulate() {  # split challenge post_mode ckpt folder alternative_routing video_
         scenario_filter="$split" \
         experiment_uid="flow_drive/$split/$folder" \
         verbose=false \
-        number_of_gpus_allocated_per_simulation=0.05 \
+        number_of_gpus_allocated_per_simulation="$GPU_SHARE" \
         hydra.searchpath="[$FD_CONFIGS,$NUPLAN_CONFIGS]" \
         ${SIM_EXTRA_ARGS:-}
 }
